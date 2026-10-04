@@ -1,0 +1,13 @@
+rules_version = '2';
+
+// Single-user personal tool: only one verified Google account may read or write anything.
+// Replace OWNER_EMAIL with your Google account's email before deploying. Until then nobody matches, so it fails closed.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == "OWNER_EMAIL";
+    }
+  }
+}

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Blk Books</title>
+<meta name="description" content="Project cash book: incoming and outgoing logs, each project's money split across bank and cash, progress billing and budgets.">
+<script>
+/* Apply a saved theme before first paint (shared key with Blk Estimator). No saved choice = follow the OS. */
+(function(){try{var t=localStorage.getItem("blk-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="books.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">₱</span>
+      <div>
+        <h1>Blk Books</h1>
+        <div class="tag">Project cash book &amp; fund breakdown</div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <nav class="tabs" id="tabs" aria-label="Sections"></nav>
+      <button class="icon-btn" id="theme-btn" type="button"></button>
+    </div>
+  </header>
+  <div id="banner-root"></div>
+  <main id="view-root">
+    <div class="panel"><div class="empty-state"><div class="big">Opening your books</div><p>Loading projects, accounts and entries…</p></div></div>
+  </main>
+</div>
+<div id="modal-root"></div>
+<div id="toast-root" aria-live="polite"></div>
+<script>
+/* Storage comes from one of three places, tried in order:
+ *   1. Claude Artifacts injects window.claude (the db capability) — nothing else is loaded.
+ *   2. Firebase (firebase-config.js + db-firebase.js) when its config is filled in.
+ *   3. db-local.js: browser-only test storage, and only on localhost.
+ * Each script that fails to load is skipped, so the same page works in all three places. */
+(function(){
+  var inClaude = !!(window.claude && window.claude.use);
+  var list = inClaude ? [] : [
+    "https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js",
+    "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js",
+    "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js",
+    "firebase-config.js",
+    "db-firebase.js",
+    "db-local.js"
+  ];
+  list.push("lib.js", "books.js");
+  (function next(i){
+    if (i >= list.length) return;
+    var s = document.createElement("script");
+    s.src = list[i];
+    s.onload = s.onerror = function(){ next(i + 1); };
+    document.body.appendChild(s);
+  })(0);
+})();
+</script>
+</body>
+</html>
