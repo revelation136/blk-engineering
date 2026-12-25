@@ -1,0 +1,4 @@
+{"version":"0.0.1","configurations":[
+ {"name":"cost-control","runtimeExecutable":"python","runtimeArgs":["app.py"],"port":8790},
+ {"name":"hosted-test","runtimeExecutable":".venv/Scripts/python.exe","runtimeArgs":["-c","import os; os.environ.update(PORT='8791', BLK_HOST='127.0.0.1', BLK_DB='data/hosted-test/t.db', BLK_SETUP_CODE='local-test-code'); import serve; serve.main()"],"port":8791}
+]}

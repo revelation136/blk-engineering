@@ -1,0 +1,20 @@
+# Render Blueprint: one web service with a 1 GB disk that holds the database and backups.
+services:
+  - type: web
+    name: blklabs-cost-control
+    runtime: python
+    plan: 0.5c-512mb
+    region: singapore          # cannot be changed after creation
+    buildCommand: pip install -r requirements.txt
+    startCommand: python serve.py
+    healthCheckPath: /healthz
+    autoDeployTrigger: 'off'   # updates go live only when you press Deploy
+    envVars:
+      - key: BLK_DB
+        value: /var/data/cost-control.db
+      - key: BLK_SETUP_CODE
+        generateValue: true
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1
