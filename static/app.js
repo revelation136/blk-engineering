@@ -71,7 +71,7 @@ function openForm({ title, note, fields, values = {}, save, remove, action = "Sa
   dialog.showModal();
 }
 
-// Records from Blk Books keep their Blk Books details; only what Cost Control adds can be edited.
+// Records from Blk Books keep their Blk Books details; only what Construction Oversight adds can be edited.
 const FROM_BLK = "Details from Blk Books are shown but can only be changed there.";
 const fromBlk = (table, item) => !!item && !!data?.blk_books?.records[table]?.includes(item.id);
 const lock = (table, fields) => fields.map(f => ({ ...f, locked: data.blk_books.managed[table].includes(f.name) }));
@@ -196,7 +196,7 @@ function historyDetail(h) {
 
 // ---------- pages ----------
 function header() {
-  $("#top").innerHTML = me ? `<div><a class="brand" href="#/">BlkLabs Cost Control</a><a href="#/">Projects</a>${me.access === "admin" ? '<a href="#/team">Team</a>' : ""}
+  $("#top").innerHTML = me ? `<div><a class="brand" href="#/">BlkLabs Construction Oversight</a><a href="#/">Projects</a>${me.access === "admin" ? '<a href="#/team">Team</a>' : ""}
     <span class="push">${esc(me.company)}, ${esc(me.name)}</span><button id="password">Password</button><button id="logout">Sign out</button></div>` : "";
   if (me) $("#password").onclick = () => openForm({ title: "Change your password", note: "This signs you out on your other devices.", save: body => api("POST", "/password", body), fields: [
     { name: "current", label: "Current password", type: "password", auto: "current-password" },
@@ -213,7 +213,7 @@ function signPage(setup, needsCode) {
   const fields = [...(setup ? [{ name: "company", label: "Company", auto: "organization" }, { name: "name", label: "Your name", auto: "name" }, ...(needsCode ? [{ name: "setup_code", label: "Setup code", auto: "off", hint: "BLK_SETUP_CODE in your hosting settings" }] : [])] : []),
     { name: "email", label: "Email", type: "email", auto: "username" },
     { name: "password", label: "Password", type: "password", auto: setup ? "new-password" : "current-password", hint: setup ? "At least 10 characters" : "" }];
-  main.innerHTML = `<div class="sign"><h1>${setup ? "Set up BlkLabs Cost Control" : "Sign in"}</h1>${setup ? '<p class="muted">This creates your company and its admin account.</p>' : ""}
+  main.innerHTML = `<div class="sign"><h1>${setup ? "Set up BlkLabs Construction Oversight" : "Sign in"}</h1>${setup ? '<p class="muted">This creates your company and its admin account.</p>' : ""}
     <form>${fields.map(f => field(f, {})).join("")}<p class="error" role="alert"></p><button class="primary">${setup ? "Create account" : "Sign in"}</button></form>${setup ? "" : '<p class="muted">Forgot your password? Ask your company admin for a reset link.</p>'}</div>`;
   wireForm($("form", main), async body => { await api("POST", setup ? "/setup" : "/login", body); await route(); });
 }

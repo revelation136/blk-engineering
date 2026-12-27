@@ -39,7 +39,7 @@ function importPage() {
   blkFile = null;
   main.innerHTML = `<div class="bar"><h1>Import from Blk Books</h1></div>
     <p>In Blk Books, open <strong>Setup</strong> or <strong>Reports</strong> and download the JSON backup. Choose that file here. You will see what changes before anything is saved.</p>
-    <p class="muted">Keep entering money in Blk Books. Import a newer backup whenever you want Cost Control to catch up.</p>
+    <p class="muted">Keep entering money in Blk Books. Import a newer backup whenever you want Construction Oversight to catch up.</p>
     <div class="pick"><label>Backup file<input type="file" id="file" accept=".json,application/json"></label></div><p class="error" id="import-error" role="alert"></p><div id="preview"></div>`;
   const error = $("#import-error"), preview = $("#preview");
   $("#file").onchange = async e => {

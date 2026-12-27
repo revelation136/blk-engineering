@@ -1,7 +1,7 @@
-"""Imports a Blk Books backup file (JSON) into Cost Control.
+"""Imports a Blk Books backup file (JSON) into Construction Oversight.
 
 Blk Books stays the place where money is entered. Each imported project is linked to its Blk Books
-project, so a newer backup updates the same records. What Cost Control adds is never overwritten:
+project, so a newer backup updates the same records. What Construction Oversight adds is never overwritten:
 cost codes, categories, links to commitments, estimates and change orders.
 """
 import json
@@ -96,7 +96,7 @@ def guess_category(line):
 
 
 def translate(backup, project):
-    """Turn one Blk Books project into Cost Control records. Nothing is written here."""
+    """Turn one Blk Books project into Construction Oversight records. Nothing is written here."""
     pid, problems, warnings = project["id"], [], []
     records = {name: {} for name in TABLES}
     rules, groups, balance = {}, {}, 0
@@ -242,13 +242,13 @@ def examine(db, company, backup, project):
         lines = rows(db, "SELECT id, code, name FROM lines WHERE project_id = ? ORDER BY code", pid)
     elif db.execute("SELECT 1 FROM projects WHERE company_id = ? AND lower(name) = lower(?)",
                     (company, plan["values"]["name"])).fetchone():
-        plan["warnings"].append("Cost Control already has a project with this name. "
+        plan["warnings"].append("Construction Oversight already has a project with this name. "
                                 "This import creates a second, separate one")
 
     plan["changes"] = {} if plan["problems"] else {
         t: compare(plan["current"][t], plan["records"][t]) for t in TABLES}
 
-    # Cost codes that can be chosen: those from Blk Books, plus any added in Cost Control.
+    # Cost codes that can be chosen: those from Blk Books, plus any added in Construction Oversight.
     imported = {r["id"]: s for s, r in plan["current"]["lines"].items()}
     options = {"none": "Not in the budget"}
     for source, line in plan["records"]["lines"].items():

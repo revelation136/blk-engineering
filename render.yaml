@@ -1,7 +1,7 @@
 # Render Blueprint: one web service with a 1 GB disk that holds the database and backups.
 services:
   - type: web
-    name: blklabs-cost-control
+    name: blklabs-construction-oversight
     runtime: python
     plan: 0.5c-512mb
     region: singapore          # cannot be changed after creation

@@ -1,4 +1,4 @@
-# BlkLabs Cost Control
+# BlkLabs Construction Oversight
 
 Needs Python 3.12 or later. Only the hosted version needs a package (`requirements.txt`).
 

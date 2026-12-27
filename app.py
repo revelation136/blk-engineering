@@ -1,4 +1,4 @@
-"""BlkLabs Cost Control: a WSGI app that uses only the Python standard library.
+"""BlkLabs Construction Oversight: a WSGI app that uses only the Python standard library.
 
 Run on this computer:  python app.py
 Run when hosted:       python serve.py
@@ -845,7 +845,7 @@ class Server(ThreadingMixIn, WSGIServer):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="BlkLabs Cost Control")
+    parser = argparse.ArgumentParser(description="BlkLabs Construction Oversight")
     parser.add_argument("--port", type=int, default=8790)
     parser.add_argument("--db", default=os.environ.get("BLK_DB") or str(ROOT / "data" / "cost-control.db"))
     parser.add_argument("--add-company", metavar="NAME", help="add a separate client company")
@@ -898,7 +898,7 @@ def main():
     # Local only on purpose. serve.py is the hosted version.
     app.start_daily_backups()
     with make_server("127.0.0.1", args.port, app, server_class=Server) as server:
-        print(f"BlkLabs Cost Control: http://localhost:{args.port}", flush=True)
+        print(f"BlkLabs Construction Oversight: http://localhost:{args.port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
