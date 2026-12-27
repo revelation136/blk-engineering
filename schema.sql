@@ -118,9 +118,43 @@ CREATE TABLE IF NOT EXISTS billings (
   work INTEGER NOT NULL CHECK (work >= 0),
   retention_rate INTEGER NOT NULL CHECK (retention_rate BETWEEN 0 AND 10000),  -- 10% = 1000
   released INTEGER NOT NULL CHECK (released >= 0),
+  deductions INTEGER NOT NULL DEFAULT 0 CHECK (deductions >= 0),
   received INTEGER NOT NULL CHECK (received >= 0),
   UNIQUE (project_id, number),
   FOREIGN KEY (project_id, company_id) REFERENCES projects(id, company_id)
+);
+
+-- From Blk Books only: money received without a billing, and transfers between projects.
+CREATE TABLE IF NOT EXISTS receipts (
+  id INTEGER PRIMARY KEY,
+  company_id INTEGER NOT NULL,
+  project_id INTEGER NOT NULL,
+  date TEXT NOT NULL,
+  party TEXT NOT NULL,
+  reference TEXT NOT NULL,
+  description TEXT NOT NULL,
+  amount INTEGER NOT NULL,  -- negative = money lent to another project
+  FOREIGN KEY (project_id, company_id) REFERENCES projects(id, company_id)
+);
+
+-- Which Blk Books project each imported project came from.
+CREATE TABLE IF NOT EXISTS blk_links (
+  project_id INTEGER PRIMARY KEY,
+  company_id INTEGER NOT NULL,
+  source_id TEXT NOT NULL,
+  exported_at TEXT NOT NULL,
+  UNIQUE (company_id, source_id),
+  FOREIGN KEY (project_id, company_id) REFERENCES projects(id, company_id)
+);
+
+-- Which Blk Books record each imported record came from.
+CREATE TABLE IF NOT EXISTS blk_records (
+  project_id INTEGER NOT NULL REFERENCES blk_links(project_id),
+  entity TEXT NOT NULL CHECK (entity IN ('lines','costs','billings','receipts')),
+  source_id TEXT NOT NULL,
+  entity_id INTEGER NOT NULL,
+  PRIMARY KEY (project_id, entity, source_id),
+  UNIQUE (entity, entity_id)
 );
 
 CREATE TABLE IF NOT EXISTS audit (
@@ -137,4 +171,6 @@ CREATE TABLE IF NOT EXISTS audit (
 );
 
 CREATE INDEX IF NOT EXISTS costs_project ON costs(project_id, date);
+CREATE INDEX IF NOT EXISTS costs_line ON costs(line_id);
+CREATE INDEX IF NOT EXISTS receipts_project ON receipts(project_id);
 CREATE INDEX IF NOT EXISTS audit_project ON audit(project_id, id);

@@ -34,6 +34,10 @@ function toast(message) { $("#toast").textContent = message; clearTimeout(toastT
 function field(f, values) {
   const value = values[f.name] ?? f.value ?? "", hint = f.hint ? `<small>${esc(f.hint)}</small>` : "";
   let input;
+  if (f.locked) {
+    const shown = f.options ? f.options[value] ?? "None" : f.type === "money" ? num(Math.round(value * 100)) : value || "None";
+    return `<label>${esc(f.label)}<input type="hidden" name="${f.name}" value="${esc(value)}"><span class="locked">${esc(shown)}</span></label>`;
+  }
   if (f.options) {
     const options = Object.entries(f.options).map(([k, v]) => `<option value="${esc(k)}" ${k === String(value) ? "selected" : ""}>${esc(v)}</option>`);
     input = `<select name="${f.name}">${f.blank ? `<option value="">${esc(f.blank)}</option>` : ""}${options.join("")}</select>`;
@@ -51,7 +55,8 @@ function wireForm(form, submit) {
     button.disabled = false;
   };
 }
-function openForm({ title, note, fields, values = {}, save, remove, action = "Save" }) {
+function openForm({ title, note, fields, values = {}, save, remove, action = "Save", wrap }) {
+  if (wrap) fields = wrap(fields);
   dialog.innerHTML = `<h2>${esc(title)}</h2>${note ? `<p class="muted">${esc(note)}</p>` : ""}<form>${fields.map(f => field(f, values)).join("")}
     <p class="error" role="alert"></p><div class="actions"><button class="primary">${esc(action)}</button><button type="button" data-close>Cancel</button>
     ${remove ? '<button type="button" class="danger">Delete</button>' : ""}</div></form>`;
@@ -66,16 +71,21 @@ function openForm({ title, note, fields, values = {}, save, remove, action = "Sa
   dialog.showModal();
 }
 
+// Records from Blk Books keep their Blk Books details; only what Cost Control adds can be edited.
+const FROM_BLK = "Details from Blk Books are shown but can only be changed there.";
+const fromBlk = (table, item) => !!item && !!data?.blk_books?.records[table]?.includes(item.id);
+const lock = (table, fields) => fields.map(f => ({ ...f, locked: data.blk_books.managed[table].includes(f.name) }));
 function projectForm(p) {
+  const linked = p && data.blk_books;
   openForm({
-    title: p ? "Edit project" : "New project",
+    title: p ? "Edit project" : "New project", note: linked ? FROM_BLK : "", wrap: linked && (fields => lock("projects", fields)),
     values: p ? { ...p, contract_value: plain(p.contract_value) } : {},
     fields: [
       { name: "code", label: "Project code" }, { name: "name", label: "Project name" },
       { name: "client", label: "Client", optional: true },
       { name: "role", label: "Your role on this project", options: ROLE },
       { name: "contract_value", label: "Contract value", type: "money", hint: "What your client pays you, before change orders" },
-      { name: "currency", label: "Currency", value: "USD", hint: "3-letter code" },
+      { name: "currency", label: "Currency", value: "PHP", hint: "3-letter code" },
       { name: "status", label: "Status", options: PSTATUS }],
     save: async body => { const r = await api(p ? "PUT" : "POST", "/projects" + (p ? "/" + p.id : ""), body); if (!p) location.hash = `#/p/${r.id}/budget`; }
   });
@@ -88,8 +98,8 @@ const FORMS = {
     { name: "remaining", label: "Still to commit", type: "money", optional: true, hint: "Leave empty to use the unspent budget. Enter your own estimate if you expect more or less." }] },
   changes: { title: "change order", fields: () => [
     { name: "number", label: "Number" }, { name: "title", label: "Title" }, { name: "date", label: "Date", type: "date", value: today() },
-    { name: "revenue", label: "Contract change", type: "money", value: "0", hint: "Added to what your client pays you" },
-    { name: "cost", label: "Budget change", type: "money", value: "0", hint: "Added to your cost budget" },
+    { name: "revenue", label: "Contract change", type: "money", value: "0", hint: data.blk_books ? "Leave at 0 if this is already a contract in Blk Books, or it counts twice" : "Added to what your client pays you" },
+    { name: "cost", label: "Budget change", type: "money", value: "0", hint: data.blk_books ? "Leave at 0 if the Blk Books allowance already includes this" : "Added to your cost budget" },
     { name: "line_id", label: "Cost code", options: lineOptions(), blank: "None" },
     { name: "status", label: "Status", options: CHANGE }] },
   commitments: { title: "commitment", fields: () => [
@@ -109,16 +119,18 @@ const FORMS = {
     { name: "work", label: "Work billed", type: "money", value: "0", hint: "This billing only, before retention and before tax" },
     { name: "retention_rate", label: "Retention %", type: "money", value: plain(data.billings.at(-1)?.retention_rate ?? 0), hint: "Kept back by the client from this billing" },
     { name: "released", label: "Retention released", type: "money", value: "0", hint: `Earlier retention you are now claiming. The client holds ${num(data.totals.retention_held)}.` },
+    { name: "deductions", label: "Other deductions", type: "money", value: "0", hint: "Anything else the client takes off, such as an advance" },
     { name: "status", label: "Status", options: BSTATUS, hint: "Drafts are left out of the totals" },
     { name: "received", label: "Received so far", type: "money", value: "0" }] }
 };
 function recordForm(table, item) {
-  const base = `/projects/${data.project.id}/${table}`, values = { ...item };
-  for (const k of ["budget", "remaining", "revenue", "cost", "amount", "work", "retention_rate", "released", "received"]) if (item && k in item) values[k] = plain(item[k]);
+  const base = `/projects/${data.project.id}/${table}`, values = { ...item }, imported = fromBlk(table, item);
+  for (const k of ["budget", "remaining", "revenue", "cost", "amount", "work", "retention_rate", "released", "deductions", "received"]) if (item && k in item) values[k] = plain(item[k]);
   openForm({
-    title: (item ? "Edit " : "Add ") + FORMS[table].title, fields: FORMS[table].fields(), values,
+    title: (item ? "Edit " : "Add ") + FORMS[table].title, fields: FORMS[table].fields(), values, note: imported ? FROM_BLK : "",
+    wrap: imported && (fields => lock(table, fields)),
     save: body => api(item ? "PUT" : "POST", base + (item ? "/" + item.id : ""), body),
-    remove: item && (() => api("DELETE", `${base}/${item.id}`))
+    remove: item && !imported && (() => api("DELETE", `${base}/${item.id}`))
   });
   const link = $("[name=commitment_id]", dialog);
   if (link) link.onchange = () => {
@@ -131,12 +143,12 @@ function recordForm(table, item) {
 const figure = (label, value, note, bad) => `<div><dt>${label}</dt><dd>${value}<small class="${bad ? "bad" : ""}">${note}</small></dd></div>`;
 // Column: [heading, cell html, is number]
 function table(cols, items, foot) {
-  const cell = (c, html) => `<td data-label="${esc(c[0])}" class="${c[2] ? "n" : ""}">${html}</td>`;
+  const cell = (c, html) => `<td data-label="${esc(c[0])}" class="${c[2] ? "n" : /^(Date|Number|Code)$/.test(c[0]) ? "nb" : ""}">${html}</td>`;
   return `<div class="table"><table><thead><tr>${cols.map(c => `<th class="${c[2] ? "n" : ""}">${esc(c[0])}</th>`).join("")}</tr></thead>
     <tbody>${items.map(i => `<tr>${cols.map(c => cell(c, c[1](i))).join("")}</tr>`).join("")}</tbody>
     ${foot ? `<tfoot><tr>${cols.map((c, i) => cell(c, foot[i])).join("")}</tr></tfoot>` : ""}</table></div>`;
 }
-const opener = (tableName, key) => i => canEdit() ? `<button class="link" data-edit="${tableName}" data-id="${i.id}">${esc(i[key])}</button>` : esc(i[key]);
+const opener = (tableName, key) => i => canEdit() && !(tableName === "billings" && fromBlk(tableName, i)) ? `<button class="link" data-edit="${tableName}" data-id="${i.id}">${esc(i[key])}</button>` : esc(i[key]);
 const signed = v => `<span class="${v < 0 ? "bad" : ""}">${num(v)}</span>`;
 const empty = (message, hint) => `<div class="empty"><strong>${message}</strong><p class="muted">${hint}</p></div>`;
 
@@ -163,19 +175,21 @@ const VIEWS = {
     const t = data.totals;
     return `<dl class="figures">${figure("Work billed", money(t.billed), t.left_to_bill < 0 ? `${num(-t.left_to_bill)} more than the contract` : `${num(t.left_to_bill)} left to bill`, t.left_to_bill < 0)}
       ${figure("Retention held by client", money(t.retention_held), "Not yet released")}${figure("Unpaid by client", money(t.unpaid), "Not including retention held")}
-      ${figure("Cash position", money(t.cash), `${num(t.received)} received less costs recorded`, t.cash < 0)}</dl>` +
+      ${figure("Cash position", money(t.cash), `${num(t.received + t.other_received)} received less costs recorded`, t.cash < 0)}</dl>` +
       (!data.billings.length ? empty("No billings yet", "Record each progress billing you send to your client.") :
         table([["Number", opener("billings", "number")], ["Date", b => b.date], ["Description", b => esc(b.description)], ["Status", b => b.status !== "draft" && b.net > 0 && !b.unpaid ? "Paid" : BSTATUS[b.status]],
-          ["Work billed", b => num(b.work), true], ["Retention", b => `${num(b.retention)} (${b.retention_rate / 100}%)`, true], ["Released", b => num(b.released), true],
-          ["Amount due", b => num(b.net), true], ["Received", b => num(b.received), true], ["Unpaid", b => b.status === "draft" ? "" : num(b.unpaid), true]], data.billings));
+          ["Work billed", b => num(b.work), true], ["Retention", b => `${num(b.retention)} (${b.retention_rate / 100}%)`, true], ["Deductions", b => num(b.deductions), true], ["Released", b => num(b.released), true],
+          ["Amount due", b => num(b.net), true], ["Received", b => num(b.received), true], ["Unpaid", b => b.status === "draft" ? "" : num(b.unpaid), true]], data.billings)) +
+      (!data.receipts.length ? "" : `<h3>Other money in and out</h3>` + table([["Date", r => r.date], ["From or care of", r => esc(r.party)], ["Reference", r => esc(r.reference)],
+        ["Description", r => esc(r.description)], ["Amount", r => signed(r.amount), true]], data.receipts) + '<p class="muted">Money received without a billing, and transfers between projects.</p>');
   }
 };
 const ENTITY = { projects: "project", lines: "cost code", changes: "change order", commitments: "commitment", costs: "cost", billings: "billing" };
-const MONEY_KEYS = ["budget", "remaining", "revenue", "cost", "amount", "contract_value", "work", "released", "received"];
+const MONEY_KEYS = ["budget", "remaining", "revenue", "cost", "amount", "contract_value", "work", "released", "deductions", "received"];
 function historyDetail(h) {
   const before = JSON.parse(h.before || "{}"), after = JSON.parse(h.after || "{}");
-  const show = (k, v) => v == null || v === "" ? "empty" : k === "retention_rate" ? v / 100 + "%" : MONEY_KEYS.includes(k) ? num(v) : String(v);
-  if (h.action === "changed") return Object.keys(after).map(k => esc(`${k.replaceAll("_", " ")}: ${show(k, before[k])} → ${show(k, after[k])}`)).join("<br>");
+  const show = (k, v) => k === "line_id" && v ? lineCode(v) || "a deleted code" : k === "commitment_id" && v ? data.commitments.find(c => c.id === v)?.number || "a deleted commitment" : v == null || v === "" ? "empty" : k === "retention_rate" ? v / 100 + "%" : MONEY_KEYS.includes(k) ? num(v) : String(v);
+  if (h.action === "changed") return Object.keys(after).map(k => esc(`${{ line_id: "cost code", commitment_id: "commitment" }[k] || k.replaceAll("_", " ")}: ${show(k, before[k])} → ${show(k, after[k])}`)).join("<br>");
   const r = h.after ? after : before;
   return esc([r.code || r.number || r.reference, r.name || r.title || r.vendor, (r.amount ?? r.work) != null ? num(r.amount ?? r.work) : "", r.released ? `${num(r.released)} retention released` : ""].filter(Boolean).join(", "));
 }
@@ -205,7 +219,7 @@ function signPage(setup, needsCode) {
 }
 async function projectsPage() {
   const list = await api("GET", "/projects");
-  main.innerHTML = `<div class="bar"><h1>Projects</h1>${canEdit() ? '<button id="sample">Load sample project</button><button class="primary" id="new">New project</button>' : ""}</div>` +
+  main.innerHTML = `<div class="bar"><h1>Projects</h1>${canEdit() ? '<button id="sample">Load sample project</button><a class="button" href="#/import">Import from Blk Books</a><button class="primary" id="new">New project</button>' : ""}</div>` +
     (!list.length ? empty("No projects yet", "Create your first project, or load the sample to look around.") :
       table([["Project", d => `<a href="#/p/${d.project.id}/budget">${esc(d.project.code)}</a>`], ["Name", d => esc(d.project.name)], ["Your role", d => ROLE[d.project.role]], ["Status", d => PSTATUS[d.project.status]],
         ["Contract", d => money(d.totals.revised_contract, d.project.currency), true], ["Forecast cost", d => money(d.totals.forecast, d.project.currency), true],
@@ -225,10 +239,11 @@ async function projectPage(id, tab) {
   } else {
     body = VIEWS[tab]();
     if (tab === "budget") buttons = `<a class="button" href="/api/projects/${id}/export.csv">Export to Excel (CSV)</a>` + (canEdit() ? '<button id="paste">Paste from Excel</button>' : "");
-    if (canEdit() && (tab === "budget" || tab === "billings" || data.lines.length)) buttons += `<button class="primary" id="add">Add ${FORMS[tab === "budget" ? "lines" : tab].title}</button>`;
+    if (canEdit() && data.blk_books && ["costs", "billings"].includes(tab)) buttons += '<a class="button" href="#/import">Import a newer backup</a>';
+    else if (canEdit() && (tab === "budget" || tab === "billings" || data.lines.length)) buttons += `<button class="primary" id="add">Add ${FORMS[tab === "budget" ? "lines" : tab].title}</button>`;
     else if (canEdit()) buttons = '<span class="muted">Add a cost code first</span>';
   }
-  main.innerHTML = `<div class="bar"><div><h1>${esc(p.name)}</h1><p class="muted">${esc([p.code, p.client, ROLE[p.role], PSTATUS[p.status]].filter(Boolean).join(" · "))}</p></div>${canEdit() ? '<button id="edit">Edit project</button>' : ""}</div>
+  main.innerHTML = `<div class="bar"><div><h1>${esc(p.name)}</h1><p class="muted">${esc([p.code, p.client, ROLE[p.role], PSTATUS[p.status]].filter(Boolean).join(" · "))}</p>${data.blk_books ? `<p class="muted">From the Blk Books backup of ${esc(new Date(data.blk_books.exported).toLocaleString())}</p>` : ""}</div>${canEdit() ? '<button id="edit">Edit project</button>' : ""}</div>
     <dl class="figures">${figure("Contract value", money(t.revised_contract), t.pending_revenue ? `${num(t.pending_revenue)} pending` : "Including approved changes")}
     ${figure("Revised budget", money(t.revised_budget), t.pending_cost ? `${num(t.pending_cost)} pending` : "Including approved changes")}
     ${figure("Forecast cost", money(t.forecast), t.variance < 0 ? `${num(-t.variance)} over budget` : t.variance ? `${num(t.variance)} under budget` : "On budget", t.variance < 0)}
@@ -279,6 +294,7 @@ async function route() {
     if (!me) return signPage(state.setup, state.setup_code);
     const [page, id, tab] = location.hash.replace(/^#\//, "").split("/");
     if (page === "p" && /^\d+$/.test(id)) await projectPage(id, Object.hasOwn(TABS, tab) ? tab : "budget");
+    else if (page === "import" && canEdit()) importPage();
     else if (page === "team" && me.access === "admin") await teamPage();
     else await projectsPage();
   } catch (x) { main.innerHTML = empty("This page could not be loaded", esc(x.message)); }

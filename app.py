@@ -26,24 +26,23 @@ from socketserver import ThreadingMixIn
 from urllib.parse import urlsplit
 from wsgiref.simple_server import WSGIServer, make_server
 
+import blkbooks
+from common import ApiError, insert, rows
+
 ROOT = Path(__file__).resolve().parent
 SESSION_SECONDS = 12 * 3600
 RESET_SECONDS = 24 * 3600
 BACKUPS_KEPT = 14
 MAX_BODY = 1_000_000
+MAX_IMPORT = 8_000_000  # only for people who are signed in
 MAX_CENTS = 10 ** 14
 CATEGORIES = ("labor", "material", "equipment", "subcontract", "other")
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/import.js": ("import.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
-
-
-class ApiError(Exception):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status, self.message = status, message
 
 
 # ---------- input rules ----------
@@ -180,6 +179,7 @@ RESOURCES = {
         "work": amount("Work billed", negative=False),
         "retention_rate": percent,
         "released": amount("Retention released", negative=False),
+        "deductions": lambda value: amount("Other deductions", negative=False)(value or 0),
         "received": amount("Received", negative=False),
     },
 }
@@ -194,11 +194,11 @@ def clean(fields, body):
 def bill(billing):
     """Add the calculated amounts to one billing. Half a cent rounds up."""
     retention = (billing["work"] * billing["retention_rate"] + 5_000) // 10_000
-    net = billing["work"] - retention + billing["released"]
+    net = billing["work"] - retention - billing["deductions"] + billing["released"]
     return dict(billing, retention=retention, net=net, unpaid=net - billing["received"])
 
 
-def summarize(project, lines, changes, commitments, costs, billings):
+def summarize(project, lines, changes, commitments, costs, billings, receipts):
     """The one place where cost figures are calculated."""
     billed = {}
     for c in costs:
@@ -242,9 +242,10 @@ def summarize(project, lines, changes, commitments, costs, billings):
     totals["retention_held"] = sum(b["retention"] - b["released"] for b in sent)
     totals["received"] = sum(b["received"] for b in sent)
     totals["unpaid"] = sum(b["unpaid"] for b in sent)
-    totals["cash"] = totals["received"] - totals["actual"]
+    totals["other_received"] = sum(r["amount"] for r in receipts)
+    totals["cash"] = totals["received"] + totals["other_received"] - totals["actual"]
     return {"project": project, "lines": rows, "changes": changes, "commitments": commitments,
-            "costs": costs, "billings": billings, "totals": totals}
+            "costs": costs, "billings": billings, "receipts": receipts, "totals": totals}
 
 
 # ---------- storage ----------
@@ -282,24 +283,22 @@ def new_user(body, access):
             "password_hash": new_password(body.get("password")), "access": access}
 
 
-def insert(db, table, values):
-    marks = ",".join("?" * len(values))
-    return db.execute(f"INSERT INTO {table} ({','.join(values)}) VALUES ({marks})",
-                      list(values.values())).lastrowid
-
-
-def rows(db, sql, *args):
-    return [dict(r) for r in db.execute(sql, args)]
-
-
 class App:
     def __init__(self, db_path):
         self.db_path = str(db_path)
         self.failures = {}
         db = self.connect()
         db.execute("PRAGMA journal_mode=WAL")
-        db.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+        self.upgrade(db)
         db.close()
+
+    @staticmethod
+    def upgrade(db):
+        """Add anything a database from an earlier version lacks. Safe to repeat."""
+        db.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+        if "deductions" not in [r["name"] for r in db.execute("PRAGMA table_info(billings)")]:
+            db.execute("ALTER TABLE billings ADD COLUMN "
+                       "deductions INTEGER NOT NULL DEFAULT 0 CHECK (deductions >= 0)")
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
@@ -340,7 +339,7 @@ class App:
             with closing(self.connect()) as db:
                 copy.backup(db)
         with closing(self.connect()) as db:  # add tables newer than the backup, end old sign-ins
-            db.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
+            self.upgrade(db)
             db.execute("DELETE FROM sessions")
             db.execute("DELETE FROM password_resets")
         return saved
@@ -373,7 +372,8 @@ class App:
 
         db, status, kind = self.connect(), 200, "application/json"
         try:
-            body = self.read_body(env) if method != "GET" else {}
+            large = path.startswith("/api/blk-books/") and self.current_user(db, env)
+            body = self.read_body(env, MAX_IMPORT if large else MAX_BODY) if method != "GET" else {}
             db.execute("BEGIN" if method == "GET" else "BEGIN IMMEDIATE")
             result = self.route(db, env, method, path, body, headers)
             db.execute("COMMIT")
@@ -395,7 +395,7 @@ class App:
                        headers + [("Content-Type", kind)])
         return [payload]
 
-    def read_body(self, env):
+    def read_body(self, env, limit):
         # JSON-only plus an origin check blocks cross-site form posts.
         if not env.get("CONTENT_TYPE", "").startswith("application/json"):
             raise ApiError(415, "Send JSON")
@@ -406,7 +406,7 @@ class App:
             size = int(env.get("CONTENT_LENGTH") or 0)
         except ValueError:
             raise ApiError(400, "Bad request")
-        if size > MAX_BODY:
+        if size > limit:
             raise ApiError(413, "That is too much data at once")
         try:
             body = json.loads(env["wsgi.input"].read(size) or b"{}")
@@ -545,9 +545,22 @@ class App:
             raise ApiError(403, "Your access is view only")
         if parts == ["sample"] and method == "POST":
             return {"id": add_sample(db, user)}
+        if parts == ["blk-books", "preview"] and method == "POST":
+            return blkbooks.preview(db, user["company_id"], body.get("backup"))
+        if parts == ["blk-books", "import"] and method == "POST":
+            return self.import_blk_books(db, user, body)
         if parts[0] != "projects":
             raise ApiError(404, "Not found")
         return self.projects(db, user, method, parts[1:], body, headers)
+
+    def import_blk_books(self, db, user, body):
+        done = blkbooks.run(db, user, body.get("backup"), body.get("projects"),
+                            body.get("choices") or {}, self.log)
+        for project in done:  # the cash here must equal the balance in Blk Books, or nothing is saved
+            loaded = self.load(db, self.find(db, "projects", project["id"], "company_id", user["company_id"]))
+            if loaded["totals"]["cash"] != project["balance"]:
+                raise ApiError(500, f"{project['name']} does not match Blk Books. Nothing was imported")
+        return {"projects": done}
 
     def users(self, db, user, method, parts, body):
         if user["access"] != "admin":
@@ -587,7 +600,7 @@ class App:
         company = user["company_id"]
         if not parts:
             if method == "GET":
-                return [self.load(db, p) for p in rows(
+                return [{"project": p, "totals": self.load(db, p)["totals"]} for p in rows(
                     db, "SELECT * FROM projects WHERE company_id = ? ORDER BY code", company)]
             if method != "POST":
                 raise ApiError(405, "Not allowed")
@@ -603,6 +616,7 @@ class App:
                 return self.load(db, project)
             if method == "PUT":
                 values = clean(PROJECT_FIELDS, body)
+                blkbooks.guard(db, pid, "projects", project, values)
                 self.save(db, user, pid, "projects", project, values)
                 return {"id": pid}
         elif parts[1:] == ["history"] and method == "GET":
@@ -624,6 +638,7 @@ class App:
         if not rest:
             if method != "POST":
                 raise ApiError(405, "Not allowed")
+            blkbooks.guard(db, pid, table)
             values = clean(RESOURCES[table], body)
             self.check_links(db, pid, table, values)
             values.update(project_id=pid, company_id=project["company_id"])
@@ -634,9 +649,11 @@ class App:
         old = self.find(db, table, rest[0], "project_id", pid)
         if method == "PUT":
             values = clean(RESOURCES[table], body)
+            blkbooks.guard(db, pid, table, old, values)
             self.check_links(db, pid, table, values, old)
             self.save(db, user, pid, table, old, values)
         elif method == "DELETE":
+            blkbooks.guard(db, pid, table, old)
             db.execute(f"DELETE FROM {table} WHERE id = ?", (old["id"],))
             self.log(db, user, pid, "deleted", table, old["id"], old, None)
         else:
@@ -657,6 +674,8 @@ class App:
     def check_links(self, db, pid, table, values, old=None):
         if values.get("line_id"):
             self.find(db, "lines", values["line_id"], "project_id", pid)
+        if table == "billings" and bill(values)["net"] < 0:
+            raise ApiError(400, "Deductions are more than the amount billed")
         if table == "billings" and values["received"]:
             if values["status"] == "draft":
                 raise ApiError(400, "Submit the billing before recording money received")
@@ -718,9 +737,11 @@ class App:
         def get(table, order):
             return rows(db, f"SELECT * FROM {table} WHERE project_id = ? ORDER BY {order}",
                         project["id"])
-        return summarize(project, get("lines", "code"), get("changes", "number"),
+        data = summarize(project, get("lines", "code"), get("changes", "number"),
                          get("commitments", "number"), get("costs", "date DESC, id DESC"),
-                         get("billings", "date, id"))
+                         get("billings", "date, id"), get("receipts", "date DESC, id DESC"))
+        data["blk_books"] = blkbooks.link_info(db, project["id"])
+        return data
 
     def save(self, db, user, pid, table, old, values):
         sets = ",".join(f"{name} = ?" for name in values)
@@ -778,7 +799,7 @@ def add_sample(db, user):
     pid = insert(db, "projects", {
         "company_id": company, "code": "SAMPLE", "name": "Sample warehouse (invented data)",
         "client": "Example client", "role": "general_contractor", "status": "active",
-        "currency": "USD", "contract_value": 120_000_000})
+        "currency": "PHP", "contract_value": 120_000_000})
     own = {"company_id": company, "project_id": pid}
     line = {}
     for code, name, category, budget in [

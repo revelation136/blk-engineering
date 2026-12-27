@@ -18,11 +18,33 @@ Data is one file, `data/cost-control.db`. Copy a file from `backups` rather than
 - Forecast margin = contract value + approved contract changes - forecast
 
 - Retention = work billed x retention %, kept back by the client until you bill its release
-- Amount due on a billing = work billed - retention + retention released
-- Cash position = money received from the client - actual costs recorded (it assumes recorded costs are paid)
+- Amount due on a billing = work billed - retention - other deductions + retention released
+- Cash position = all money received, with transfers between projects - actual costs recorded (it assumes recorded costs are paid)
 
 Billing amounts are before tax. Draft billings are left out of the totals.
 Pending changes and draft commitments are left out of the forecast.
+
+## Import from Blk Books
+
+Enter money once, in Blk Books. There, download the JSON backup (Setup or Reports). Here, open
+Projects > Import from Blk Books and choose the file. You see the changes before anything is saved.
+
+- It brings in projects, contract values, budget lines, costs, billings and money received.
+  Contracts are added together into one contract value.
+- A cost that fits one budget line gets that cost code. You choose the code when a cost fits several
+  lines or none.
+- Importing a newer backup adds, updates and removes records to match Blk Books, without duplicates.
+  Older backups are refused.
+- Cost codes, categories, estimates, commitments and change orders that you set here are kept. A cost
+  stays on the code it was first given until you move it here.
+- Imported details can only be changed in Blk Books, and new costs and billings are added there.
+- Each project's cash must equal its Blk Books balance exactly, or nothing is saved.
+
+Watch out for: variations entered as contracts in Blk Books are already in the contract value, so do not
+also add their contract change as a change order here. If you undo a spreadsheet import in Blk Books and
+import it again, its records count as new, so links to commitments made here are lost.
+
+Backup files hold real financial data. Never put one in this folder's Git repository.
 
 ## Client companies
 
