@@ -50,8 +50,10 @@ After a restore, everyone has to sign in again.
 `render.yaml` describes the setup: one small paid web service in Singapore with a 1 GB disk.
 Render supplies HTTPS. The region cannot be changed after creation, so check it first.
 
-1. Put this folder in a **private** GitHub repository. `.gitignore` leaves out the database.
-2. In Render, choose New > Blueprint, pick the repository, check the price and create it.
+1. Push this folder to the `cost-control` branch on GitHub. `main` there is a different app, Blk Books,
+   so do not merge the two. `.gitignore` leaves out the database; never commit data or codes.
+2. In Render, choose New > Blueprint, pick the repository and the
+   `cost-control` branch, check the price and create it.
 3. Open the service's Environment page and copy `BLK_SETUP_CODE`.
 4. Open the app's address, enter that code and create your admin account.
 5. In the service's Shell, run `python app.py --backup` and confirm it reports a backup.
