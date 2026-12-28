@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BlkLabs Construction Control</title>
+<meta name="claude:search" content="Construction control app that keeps contract scope, site progress, material requests, allowances, stock and progress invoices in one project record. A person sets up contracts and variation orders, logs work done, requests materials and bills finished work as PDF invoices. Blue header with page tabs over plain tables. Also a construction project management, cost control or progress billing tool.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<p style="margin:0;max-width:none;padding:8px 24px;background:#fff4d6;color:#4a3800;font-size:14px"><a href="/" style="color:inherit">Back to Construction Oversight</a>. Records here are saved only in this browser, not in Construction Oversight. Anyone using this browser can see them, even after you sign out. Download backups in Settings.</p>
+<div id="app"><p style="padding:24px">Loading BlkLabs Construction Control…</p></div>
+<div id="modal"></div>
+<div id="toast" role="status"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js" integrity="sha512-qZvrmS2ekKPF2mSznTQsxqPgnpkI4DNTlrdUmTzrDgektczlKNRRhy5X5AAOnx5S09ydFYWWNSfcEqDTTHgtNA==" crossorigin="anonymous" referrerpolicy="no-referrer" defer></script>
+<script src="js/model.js" defer></script>
+<script src="js/store.js" defer></script>
+<script src="js/sample.js" defer></script>
+<script src="js/views.js" defer></script>
+<script src="js/pdf.js" defer></script>
+<script src="js/app.js" defer></script>
+</body>
+</html>

@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS projects (
   status TEXT NOT NULL CHECK (status IN ('active','on_hold','complete')),
   currency TEXT NOT NULL,
   contract_value INTEGER NOT NULL,
+  location TEXT NOT NULL DEFAULT '',
+  award_year INTEGER,
+  parent_id INTEGER REFERENCES projects(id),  -- set when this is one contract inside a main project
   UNIQUE (company_id, code),
   UNIQUE (id, company_id)
 );
@@ -80,7 +83,7 @@ CREATE TABLE IF NOT EXISTS commitments (
   line_id INTEGER NOT NULL,
   number TEXT NOT NULL,
   vendor TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('purchase_order','subcontract')),
+  kind TEXT NOT NULL CHECK (kind IN ('purchase_order','subcontract','allowance')),
   date TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('draft','approved','closed')),
   amount INTEGER NOT NULL CHECK (amount >= 0),
@@ -88,6 +91,21 @@ CREATE TABLE IF NOT EXISTS commitments (
   UNIQUE (id, line_id, project_id),
   FOREIGN KEY (project_id, company_id) REFERENCES projects(id, company_id),
   FOREIGN KEY (line_id, project_id) REFERENCES lines(id, project_id)
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+  id INTEGER PRIMARY KEY,
+  company_id INTEGER NOT NULL REFERENCES companies(id),
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('bank','cash','ewallet')),
+  currency TEXT NOT NULL,
+  opening_date TEXT NOT NULL,
+  opening_balance INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active','closed')),
+  statement_date TEXT,  -- last check against a bank statement or cash count
+  statement_balance INTEGER,
+  UNIQUE (company_id, name),
+  UNIQUE (id, company_id)
 );
 
 CREATE TABLE IF NOT EXISTS costs (
@@ -101,6 +119,8 @@ CREATE TABLE IF NOT EXISTS costs (
   reference TEXT NOT NULL DEFAULT '',
   description TEXT NOT NULL DEFAULT '',
   amount INTEGER NOT NULL,  -- negative = credit
+  account_id INTEGER REFERENCES accounts(id),  -- NULL = not paid yet
+  paid_on TEXT,
   FOREIGN KEY (project_id, company_id) REFERENCES projects(id, company_id),
   FOREIGN KEY (line_id, project_id) REFERENCES lines(id, project_id),
   FOREIGN KEY (commitment_id, line_id, project_id) REFERENCES commitments(id, line_id, project_id)
@@ -119,42 +139,46 @@ CREATE TABLE IF NOT EXISTS billings (
   retention_rate INTEGER NOT NULL CHECK (retention_rate BETWEEN 0 AND 10000),  -- 10% = 1000
   released INTEGER NOT NULL CHECK (released >= 0),
   deductions INTEGER NOT NULL DEFAULT 0 CHECK (deductions >= 0),
-  received INTEGER NOT NULL CHECK (received >= 0),
+  received INTEGER NOT NULL DEFAULT 0 CHECK (received >= 0),  -- no longer used; see payments
   UNIQUE (project_id, number),
   FOREIGN KEY (project_id, company_id) REFERENCES projects(id, company_id)
 );
 
--- From Blk Books only: money received without a billing, and transfers between projects.
-CREATE TABLE IF NOT EXISTS receipts (
+-- Money received from clients. A payment without a billing is an advance or a direct payment.
+CREATE TABLE IF NOT EXISTS payments (
   id INTEGER PRIMARY KEY,
   company_id INTEGER NOT NULL,
   project_id INTEGER NOT NULL,
+  billing_id INTEGER,
+  account_id INTEGER,  -- NULL only for amounts recorded before accounts existed
   date TEXT NOT NULL,
-  party TEXT NOT NULL,
-  reference TEXT NOT NULL,
-  description TEXT NOT NULL,
-  amount INTEGER NOT NULL,  -- negative = money lent to another project
-  FOREIGN KEY (project_id, company_id) REFERENCES projects(id, company_id)
+  party TEXT NOT NULL DEFAULT '',
+  reference TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  FOREIGN KEY (project_id, company_id) REFERENCES projects(id, company_id),
+  FOREIGN KEY (billing_id, project_id) REFERENCES billings(id, project_id),
+  FOREIGN KEY (account_id, company_id) REFERENCES accounts(id, company_id)
 );
 
--- Which Blk Books project each imported project came from.
-CREATE TABLE IF NOT EXISTS blk_links (
-  project_id INTEGER PRIMARY KEY,
-  company_id INTEGER NOT NULL,
-  source_id TEXT NOT NULL,
-  exported_at TEXT NOT NULL,
-  UNIQUE (company_id, source_id),
-  FOREIGN KEY (project_id, company_id) REFERENCES projects(id, company_id)
-);
-
--- Which Blk Books record each imported record came from.
-CREATE TABLE IF NOT EXISTS blk_records (
-  project_id INTEGER NOT NULL REFERENCES blk_links(project_id),
-  entity TEXT NOT NULL CHECK (entity IN ('lines','costs','billings','receipts')),
-  source_id TEXT NOT NULL,
-  entity_id INTEGER NOT NULL,
-  PRIMARY KEY (project_id, entity, source_id),
-  UNIQUE (entity, entity_id)
+-- Transfers between accounts or projects, loans, and money that belongs to no project.
+CREATE TABLE IF NOT EXISTS moves (
+  id INTEGER PRIMARY KEY,
+  company_id INTEGER NOT NULL REFERENCES companies(id),
+  kind TEXT NOT NULL CHECK (kind IN ('transfer','loan_in','loan_out','other_in','other_out')),
+  date TEXT NOT NULL,
+  account_id INTEGER NOT NULL,
+  to_account_id INTEGER,
+  project_id INTEGER,  -- NULL = the company's own money
+  to_project_id INTEGER,
+  party TEXT NOT NULL DEFAULT '',
+  reference TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  FOREIGN KEY (account_id, company_id) REFERENCES accounts(id, company_id),
+  FOREIGN KEY (to_account_id, company_id) REFERENCES accounts(id, company_id),
+  FOREIGN KEY (project_id, company_id) REFERENCES projects(id, company_id),
+  FOREIGN KEY (to_project_id, company_id) REFERENCES projects(id, company_id)
 );
 
 CREATE TABLE IF NOT EXISTS audit (
@@ -172,5 +196,7 @@ CREATE TABLE IF NOT EXISTS audit (
 
 CREATE INDEX IF NOT EXISTS costs_project ON costs(project_id, date);
 CREATE INDEX IF NOT EXISTS costs_line ON costs(line_id);
-CREATE INDEX IF NOT EXISTS receipts_project ON receipts(project_id);
+CREATE UNIQUE INDEX IF NOT EXISTS billings_key ON billings(id, project_id);
+CREATE INDEX IF NOT EXISTS payments_project ON payments(project_id);
+CREATE INDEX IF NOT EXISTS moves_company ON moves(company_id, date);
 CREATE INDEX IF NOT EXISTS audit_project ON audit(project_id, id);

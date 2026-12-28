@@ -26,7 +26,8 @@ from socketserver import ThreadingMixIn
 from urllib.parse import urlsplit
 from wsgiref.simple_server import WSGIServer, make_server
 
-import blkbooks
+import codes
+import money as accounts
 from common import ApiError, insert, rows
 
 ROOT = Path(__file__).resolve().parent
@@ -34,15 +35,26 @@ SESSION_SECONDS = 12 * 3600
 RESET_SECONDS = 24 * 3600
 BACKUPS_KEPT = 14
 MAX_BODY = 1_000_000
-MAX_IMPORT = 8_000_000  # only for people who are signed in
 MAX_CENTS = 10 ** 14
 CATEGORIES = ("labor", "material", "equipment", "subcontract", "other")
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-    "/import.js": ("import.js", "text/javascript; charset=utf-8"),
+    "/money.js": ("money.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
+# Construction Control: a separate page for signed-in people that keeps its records in their browser.
+CONTROL = "/construction-control/"
+CONTROL_FILES = {
+    CONTROL: ("index.html", "text/html; charset=utf-8"),
+    CONTROL + "style.css": ("style.css", "text/css; charset=utf-8"),
+    **{f"{CONTROL}js/{name}.js": (f"js/{name}.js", "text/javascript; charset=utf-8")
+       for name in ("app", "model", "pdf", "sample", "store", "views")},
+}
+# Its bars are sized with style attributes; its invoice PDFs and font come from these two sites.
+CONTROL_POLICY = ("default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com/ajax/libs/jspdf/; "
+                  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+                  "font-src https://fonts.gstatic.com; frame-ancestors 'none'")
 
 
 # ---------- input rules ----------
@@ -127,14 +139,25 @@ def currency(value):
     return value
 
 
+def award_year(value):
+    if value in (None, ""):
+        return None
+    if not re.fullmatch(r"(19|20)[0-9]{2}", str(value).strip()):
+        raise ApiError(400, "Year awarded must be a year such as 2026")
+    return int(value)
+
+
 PROJECT_FIELDS = {
     "code": text("Project code", limit=30),
     "name": text("Project name"),
     "client": text("Client", required=False),
+    "location": text("Location", required=False),
+    "award_year": award_year,
     "role": choice("Your role", "general_contractor", "subcontractor", "manager", "design"),
     "status": choice("Status", "active", "on_hold", "complete"),
     "currency": currency,
     "contract_value": amount("Contract value", negative=False),
+    "parent_id": ref("Main project", required=False),
 }
 RESOURCES = {
     "lines": {
@@ -156,7 +179,7 @@ RESOURCES = {
     "commitments": {
         "number": text("Number", limit=30),
         "vendor": text("Vendor"),
-        "kind": choice("Type", "purchase_order", "subcontract"),
+        "kind": choice("Type", "purchase_order", "subcontract", "allowance"),
         "date": day,
         "status": choice("Status", "draft", "approved", "closed"),
         "line_id": ref("Cost code"),
@@ -170,6 +193,17 @@ RESOURCES = {
         "reference": text("Reference", required=False, limit=80),
         "description": text("Description", required=False, limit=500),
         "amount": amount("Amount"),
+        "account_id": ref("Account", required=False),
+        "paid_on": lambda value: day(value) if value else None,
+    },
+    "payments": {
+        "date": day,
+        "account_id": ref("Account"),
+        "billing_id": ref("Billing", required=False),
+        "party": text("Received from", required=False),
+        "reference": text("Reference", required=False, limit=80),
+        "description": text("Description", required=False, limit=500),
+        "amount": amount("Amount", negative=False),
     },
     "billings": {
         "number": text("Number", limit=30),
@@ -180,9 +214,37 @@ RESOURCES = {
         "retention_rate": percent,
         "released": amount("Retention released", negative=False),
         "deductions": lambda value: amount("Other deductions", negative=False)(value or 0),
-        "received": amount("Received", negative=False),
     },
 }
+
+
+COMPANY_RESOURCES = {
+    "accounts": {
+        "name": text("Name", limit=80),
+        "kind": choice("Type", "bank", "cash", "ewallet"),
+        "currency": currency,
+        "opening_date": day,
+        "opening_balance": amount("Opening balance"),
+        "status": choice("Status", "active", "closed"),
+        "statement_date": lambda value: day(value) if value else None,
+        "statement_balance": amount("Statement balance", optional=True),
+    },
+    "moves": {
+        "kind": choice("Type", "transfer", "loan_in", "loan_out", "other_in", "other_out"),
+        "date": day,
+        "account_id": ref("Account"),
+        "to_account_id": ref("Account", required=False),
+        "project_id": ref("Project", required=False),
+        "to_project_id": ref("Project", required=False),
+        "party": text("Name", required=False),
+        "reference": text("Reference", required=False, limit=80),
+        "description": text("Description", required=False, limit=500),
+        "amount": amount("Amount", negative=False),
+    },
+}
+
+
+MOVABLE = ("costs", "billings", "payments")
 
 
 def clean(fields, body):
@@ -191,14 +253,14 @@ def clean(fields, body):
 
 # ---------- cost rules ----------
 
-def bill(billing):
+def bill(billing, received=0):
     """Add the calculated amounts to one billing. Half a cent rounds up."""
     retention = (billing["work"] * billing["retention_rate"] + 5_000) // 10_000
     net = billing["work"] - retention - billing["deductions"] + billing["released"]
-    return dict(billing, retention=retention, net=net, unpaid=net - billing["received"])
+    return dict(billing, retention=retention, net=net, received=received, unpaid=net - received)
 
 
-def summarize(project, lines, changes, commitments, costs, billings, receipts):
+def summarize(project, lines, changes, commitments, costs, billings, payments, moves):
     """The one place where cost figures are calculated."""
     billed = {}
     for c in costs:
@@ -235,17 +297,26 @@ def summarize(project, lines, changes, commitments, costs, billings, receipts):
     totals["pending_revenue"] = sum(c["revenue"] for c in changes if c["status"] == "pending")
     totals["pending_cost"] = sum(c["cost"] for c in changes if c["status"] == "pending")
 
-    billings = [bill(b) for b in billings]
+    paid = {}
+    for p in payments:
+        paid[p["billing_id"]] = paid.get(p["billing_id"], 0) + p["amount"]
+    billings = [bill(b, paid.get(b["id"], 0)) for b in billings]
+    moves = [dict(m, effect=accounts.project_effect(m, project["id"])) for m in moves]
     sent = [b for b in billings if b["status"] != "draft"]
     totals["billed"] = sum(b["work"] for b in sent)
     totals["left_to_bill"] = totals["revised_contract"] - totals["billed"]
     totals["retention_held"] = sum(b["retention"] - b["released"] for b in sent)
     totals["received"] = sum(b["received"] for b in sent)
     totals["unpaid"] = sum(b["unpaid"] for b in sent)
-    totals["other_received"] = sum(r["amount"] for r in receipts)
-    totals["cash"] = totals["received"] + totals["other_received"] - totals["actual"]
+    totals["other_received"] = paid.get(None, 0)
+    totals["unpaid_costs"] = sum(c["amount"] for c in costs if not c["account_id"])
+    totals["moves"] = sum(m["effect"] for m in moves)
+    totals["loans"] = sum(m["effect"] for m in moves if m["kind"].startswith("loan"))
+    totals["cash"] = (totals["received"] + totals["other_received"] + totals["moves"]
+                      - totals["actual"] + totals["unpaid_costs"])
     return {"project": project, "lines": rows, "changes": changes, "commitments": commitments,
-            "costs": costs, "billings": billings, "receipts": receipts, "totals": totals}
+            "costs": costs, "billings": billings, "payments": payments,
+            "moves": moves, "totals": totals}
 
 
 # ---------- storage ----------
@@ -296,15 +367,61 @@ class App:
     def upgrade(db):
         """Add anything a database from an earlier version lacks. Safe to repeat."""
         db.executescript((ROOT / "schema.sql").read_text(encoding="utf-8"))
-        if "deductions" not in [r["name"] for r in db.execute("PRAGMA table_info(billings)")]:
-            db.execute("ALTER TABLE billings ADD COLUMN "
-                       "deductions INTEGER NOT NULL DEFAULT 0 CHECK (deductions >= 0)")
+        for table, column, kind in [
+                ("billings", "deductions", "INTEGER NOT NULL DEFAULT 0 CHECK (deductions >= 0)"),
+                ("projects", "location", "TEXT NOT NULL DEFAULT ''"),
+                ("projects", "award_year", "INTEGER"),
+                ("projects", "parent_id", "INTEGER REFERENCES projects(id)"),
+                ("costs", "account_id", "INTEGER REFERENCES accounts(id)"),
+                ("costs", "paid_on", "TEXT")]:
+            if column not in [r["name"] for r in db.execute(f"PRAGMA table_info({table})")]:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        App.move_old_receipts(db)
+        App.allow_allowances(db)
 
     def connect(self):
         db = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         return db
+
+    @staticmethod
+    def allow_allowances(db):
+        """SQLite cannot change a column's allowed values, so an older commitments table is rebuilt once."""
+        old = db.execute("SELECT sql FROM sqlite_master WHERE name = 'commitments'").fetchone()[0]
+        if "'allowance'" in old:
+            return
+        new = re.search(r"CREATE TABLE IF NOT EXISTS commitments (\(.*?\n\));",
+                        (ROOT / "schema.sql").read_text(encoding="utf-8"), re.S)[1]
+        extra = [r[0] for r in db.execute("SELECT sql FROM sqlite_master WHERE tbl_name = 'commitments' "
+                                          "AND type <> 'table' AND sql IS NOT NULL")]
+        columns = ",".join(r["name"] for r in db.execute("PRAGMA table_info(commitments)"))
+        db.execute("PRAGMA foreign_keys = OFF")
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(f"CREATE TABLE commitments_new {new}")
+            db.execute(f"INSERT INTO commitments_new ({columns}) SELECT {columns} FROM commitments")
+            db.execute("DROP TABLE commitments")
+            db.execute("ALTER TABLE commitments_new RENAME TO commitments")
+            for sql in extra:
+                db.execute(sql)
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise sqlite3.IntegrityError("commitments could not be upgraded")
+            db.execute("COMMIT")
+        finally:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            db.execute("PRAGMA foreign_keys = ON")
+
+    @staticmethod
+    def move_old_receipts(db):
+        """Billings once held a single received total. Turn each one into a payment."""
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""INSERT INTO payments (company_id, project_id, billing_id, date, description, amount)
+                      SELECT company_id, project_id, id, date, 'Recorded before accounts were added', received
+                      FROM billings WHERE received > 0""")
+        db.execute("UPDATE billings SET received = 0 WHERE received > 0")
+        db.execute("COMMIT")
 
     # ---------- backups ----------
 
@@ -369,11 +486,12 @@ class App:
             name, kind = STATIC[path]
             start_response("200 OK", headers + [("Content-Type", kind)])
             return [(ROOT / "static" / name).read_bytes()]
+        if method == "GET" and (path in CONTROL_FILES or path == CONTROL.rstrip("/")):
+            return self.control_page(env, start_response, path, headers)
 
         db, status, kind = self.connect(), 200, "application/json"
         try:
-            large = path.startswith("/api/blk-books/") and self.current_user(db, env)
-            body = self.read_body(env, MAX_IMPORT if large else MAX_BODY) if method != "GET" else {}
+            body = self.read_body(env) if method != "GET" else {}
             db.execute("BEGIN" if method == "GET" else "BEGIN IMMEDIATE")
             result = self.route(db, env, method, path, body, headers)
             db.execute("COMMIT")
@@ -395,7 +513,18 @@ class App:
                        headers + [("Content-Type", kind)])
         return [payload]
 
-    def read_body(self, env, limit):
+    def control_page(self, env, start_response, path, headers):
+        with closing(self.connect()) as db:
+            user = self.current_user(db, env)
+        if not user or path not in CONTROL_FILES:
+            start_response("302 Found", headers + [("Location", CONTROL if user else "/")])
+            return [b""]
+        name, kind = CONTROL_FILES[path]
+        headers = [(k, CONTROL_POLICY if k == "Content-Security-Policy" else v) for k, v in headers]
+        start_response("200 OK", headers + [("Content-Type", kind)])
+        return [(ROOT / "construction-control" / name).read_bytes()]
+
+    def read_body(self, env):
         # JSON-only plus an origin check blocks cross-site form posts.
         if not env.get("CONTENT_TYPE", "").startswith("application/json"):
             raise ApiError(415, "Send JSON")
@@ -406,7 +535,7 @@ class App:
             size = int(env.get("CONTENT_LENGTH") or 0)
         except ValueError:
             raise ApiError(400, "Bad request")
-        if size > limit:
+        if size > MAX_BODY:
             raise ApiError(413, "That is too much data at once")
         try:
             body = json.loads(env["wsgi.input"].read(size) or b"{}")
@@ -545,22 +674,37 @@ class App:
             raise ApiError(403, "Your access is view only")
         if parts == ["sample"] and method == "POST":
             return {"id": add_sample(db, user)}
-        if parts == ["blk-books", "preview"] and method == "POST":
-            return blkbooks.preview(db, user["company_id"], body.get("backup"))
-        if parts == ["blk-books", "import"] and method == "POST":
-            return self.import_blk_books(db, user, body)
+        if parts == ["money"] and method == "GET":
+            return accounts.overview(db, user["company_id"])
+        if parts[0] in COMPANY_RESOURCES and len(parts) in (1, 2):
+            return self.company_record(db, user, method, parts[0], parts[1:], body)
         if parts[0] != "projects":
             raise ApiError(404, "Not found")
         return self.projects(db, user, method, parts[1:], body, headers)
 
-    def import_blk_books(self, db, user, body):
-        done = blkbooks.run(db, user, body.get("backup"), body.get("projects"),
-                            body.get("choices") or {}, self.log)
-        for project in done:  # the cash here must equal the balance in Blk Books, or nothing is saved
-            loaded = self.load(db, self.find(db, "projects", project["id"], "company_id", user["company_id"]))
-            if loaded["totals"]["cash"] != project["balance"]:
-                raise ApiError(500, f"{project['name']} does not match Blk Books. Nothing was imported")
-        return {"projects": done}
+    def company_record(self, db, user, method, table, rest, body):
+        """Accounts and moves belong to the company, not to one project."""
+        company = user["company_id"]
+        old = self.find(db, table, rest[0], "company_id", company) if rest else None
+        if method == "GET" and table == "accounts" and old:
+            return accounts.statement(db, company, old["id"])
+        if method == "DELETE" and old:
+            db.execute(f"DELETE FROM {table} WHERE id = ?", (old["id"],))
+            self.log(db, user, old.get("project_id"), "deleted", table, old["id"], old, None)
+            return {"id": old["id"]}
+        if method != ("PUT" if old else "POST"):
+            raise ApiError(405, "Not allowed")
+        values = clean(COMPANY_RESOURCES[table], body)
+        if table == "accounts":
+            accounts.check_account_change(db, company, old, values)
+        else:
+            accounts.check_move(db, company, values)
+        if old:
+            self.save(db, user, values.get("project_id"), table, old, values)
+            return {"id": old["id"]}
+        new = insert(db, table, dict(values, company_id=company))
+        self.log(db, user, values.get("project_id"), "created", table, new, None, values)
+        return {"id": new}
 
     def users(self, db, user, method, parts, body):
         if user["access"] != "admin":
@@ -600,15 +744,21 @@ class App:
         company = user["company_id"]
         if not parts:
             if method == "GET":
-                return [{"project": p, "totals": self.load(db, p)["totals"]} for p in rows(
+                return [{"project": p, "totals": self.load(db, p)["group"]} for p in rows(
                     db, "SELECT * FROM projects WHERE company_id = ? ORDER BY code", company)]
             if method != "POST":
                 raise ApiError(405, "Not allowed")
+            body["award_year"] = body.get("award_year") or date.today().year
+            if not str(body.get("code") or "").strip():
+                body["code"] = self.suggest_code(db, company, body)["code"]
             values = dict(clean(PROJECT_FIELDS, body), company_id=company)
+            self.check_parent(db, company, values)
             new = insert(db, "projects", values)
             self.log(db, user, new, "created", "projects", new, None, values)
             return {"id": new}
 
+        if parts == ["suggest-code"] and method == "POST":
+            return self.suggest_code(db, company, body)
         project = self.find(db, "projects", parts[0], "company_id", company)
         pid = project["id"]
         if len(parts) == 1:
@@ -616,9 +766,18 @@ class App:
                 return self.load(db, project)
             if method == "PUT":
                 values = clean(PROJECT_FIELDS, body)
-                blkbooks.guard(db, pid, "projects", project, values)
+                if values["currency"] != project["currency"] and db.execute(
+                        "SELECT 1 FROM costs WHERE project_id = ? AND account_id IS NOT NULL UNION "
+                        "SELECT 1 FROM payments WHERE project_id = ? UNION "
+                        "SELECT 1 FROM moves WHERE ? IN (project_id, to_project_id)", (pid,) * 3).fetchone():
+                    raise ApiError(400, "Money is already recorded for this project, so its currency cannot change")
+                self.check_parent(db, company, values, project)
                 self.save(db, user, pid, "projects", project, values)
                 return {"id": pid}
+            if method == "DELETE":
+                return self.delete_project(db, user, project, body.get("confirm"))
+        elif parts[1:] == ["cashflow"] and method == "GET":
+            return accounts.cash_flow(db, company, [project, *self.contracts(db, project)])
         elif parts[1:] == ["history"] and method == "GET":
             return rows(db, "SELECT at, user_name, action, entity, before, after FROM audit "
                             "WHERE project_id = ? ORDER BY id DESC LIMIT 200", pid)
@@ -626,22 +785,200 @@ class App:
             name = re.sub(r"[^A-Za-z0-9_-]", "_", project["code"])
             headers.append(("Content-Disposition",
                             f'attachment; filename="{name}-cost-report.csv"'))
-            return export_csv(self.load(db, project))
+            return export_csv(self.load(db, project), [self.load(db, c) for c in self.contracts(db, project)])
         elif parts[1:] == ["import"] and method == "POST":
             return {"added": self.import_lines(db, user, project, str(body.get("text") or ""))}
+        elif parts[1:] == ["split"] and method == "POST":
+            return self.split_cost(db, user, project, body)
+        elif parts[1:] == ["split-costs"] and method == "POST":
+            return self.split_recorded(db, user, project, body.get("costs"))
+        elif parts[1] in MOVABLE and parts[3:] == ["move"] and method == "POST":
+            return self.move_record(db, user, project, parts[1], parts[2], body.get("project_id"))
         elif parts[1] in RESOURCES and len(parts) in (2, 3):
             return self.resource(db, user, method, project, parts[1], parts[2:], body)
         raise ApiError(404, "Not found")
+
+    @staticmethod
+    def suggest_code(db, company, body):
+        return codes.suggest(db, company, str(body.get("name") or "")[:200], str(body.get("location") or "")[:200],
+                             award_year(body.get("award_year")) or date.today().year,
+                             App.find(db, "projects", body["parent_id"], "company_id", company)
+                             if body.get("parent_id") else None, bool(body.get("several")))
+
+    @staticmethod
+    def contracts(db, project):
+        return rows(db, "SELECT * FROM projects WHERE parent_id = ? ORDER BY code", project["id"])
+
+    def check_parent(self, db, company, values, old=None):
+        """A main project holds contracts, one level deep, all in one currency."""
+        inside = self.contracts(db, old) if old else []
+        if any(c["currency"] != values["currency"] for c in inside):
+            raise ApiError(400, "Its contracts use another currency")
+        if not values["parent_id"]:
+            return
+        parent = self.find(db, "projects", values["parent_id"], "company_id", company)
+        if inside or parent["parent_id"] or (old and parent["id"] == old["id"]):
+            raise ApiError(400, "A contract cannot hold other contracts")
+        if parent["currency"] != values["currency"]:
+            raise ApiError(400, f"The main project uses {parent['currency']}")
+
+    def delete_project(self, db, user, project, confirm):
+        """Delete a project or contract with everything recorded in it, after making a backup."""
+        pid = project["id"]
+        if user["access"] != "admin":
+            raise ApiError(403, "Only an admin can delete a project")
+        inside = len(self.contracts(db, project))
+        if inside:
+            raise ApiError(400, f"Delete its {inside} {'contract' if inside == 1 else 'contracts'} first")
+        if str(confirm or "").strip() != project["code"]:
+            raise ApiError(400, f"Type {project['code']} to confirm")
+        if db.execute("SELECT 1 FROM moves WHERE kind = 'transfer' AND ? IN (project_id, to_project_id) "
+                      "AND project_id IS NOT to_project_id", (pid,)).fetchone():
+            raise ApiError(400, "Money was transferred between this and another project or your company money. "
+                                "Delete that transfer under Money first")
+        label = re.sub(r"[^A-Za-z0-9_-]", "_", project["code"])
+        saved = self.backup(time.strftime(f"before-deleting-{label}-%Y%m%d-%H%M%S"))
+        removed = {}
+        for table in ("payments", "costs", "billings", "commitments", "changes", "lines", "moves"):
+            removed[table] = db.execute(f"DELETE FROM {table} WHERE project_id = ?", (pid,)).rowcount
+        # A later project may get the same id, so the old history must not appear in it.
+        db.execute("UPDATE audit SET project_id = NULL WHERE project_id = ?", (pid,))
+        db.execute("DELETE FROM projects WHERE id = ?", (pid,))
+        self.log(db, user, project["parent_id"], "deleted", "projects", pid, project, None)
+        return {"backup": saved.name, "removed": removed}
+
+    def move_record(self, db, user, project, table, item_id, target_id):
+        """Move a cost, billing or payment to another contract of the same main project."""
+        item = self.find(db, table, item_id, "project_id", project["id"])
+        target = self.find(db, "projects", target_id, "company_id", project["company_id"])
+        if (target["parent_id"] or target["id"]) != (project["parent_id"] or project["id"]):
+            raise ApiError(400, "Choose a contract in the same main project")
+        if target["id"] == project["id"]:
+            return {"id": item["id"]}
+        db.execute("PRAGMA defer_foreign_keys = ON")  # a billing and its payments change together
+        if table == "costs":
+            if item["commitment_id"]:
+                raise ApiError(400, "This cost is against a commitment. Remove that link first")
+            db.execute("UPDATE costs SET project_id = ?, line_id = ? WHERE id = ?",
+                       (target["id"], self.matching_line(db, user, item["line_id"], target), item["id"]))
+        elif table == "payments":
+            if item["billing_id"]:
+                raise ApiError(400, "This payment is for a billing. Move the billing and its payments go with it")
+            db.execute("UPDATE payments SET project_id = ? WHERE id = ?", (target["id"], item["id"]))
+        else:
+            db.execute("UPDATE billings SET project_id = ? WHERE id = ?", (target["id"], item["id"]))
+            db.execute("UPDATE payments SET project_id = ? WHERE billing_id = ?", (target["id"], item["id"]))
+        for pid in (project["id"], target["id"]):
+            self.check_retention(db, pid, table)
+            self.log(db, user, pid, "changed", table, item["id"],
+                     {"contract": project["code"]}, {"contract": target["code"]})
+        return {"id": item["id"]}
+
+    def split_cost(self, db, user, project, body):
+        """Record one payment as a cost in several contracts. The shares must add up to it exactly."""
+        values = clean(RESOURCES["costs"], dict(body, commitment_id=None))
+        inside = self.contracts(db, project)
+        shares = self.read_shares(inside, body.get("shares"), values["amount"])
+        line = db.execute("SELECT project_id FROM lines WHERE id = ?", (values["line_id"],)).fetchone()
+        if not line or line["project_id"] not in (project["id"], *(c["id"] for c in inside)):
+            raise ApiError(404, "Not found")
+        return {"ids": [new for new, _ in self.add_shares(db, user, values, shares)]}
+
+    def split_recorded(self, db, user, project, given):
+        """Replace costs shared by all contracts with one cost per contract.
+
+        Budget and commitment follow the money, so the whole project's figures stay the same."""
+        inside = self.contracts(db, project)
+        if not isinstance(given, list) or not given or not all(isinstance(g, dict) for g in given):
+            raise ApiError(400, "Choose the costs to split")
+        costs = [self.find(db, "costs", item.get("id"), "project_id", project["id"]) for item in given]
+        if len({cost["id"] for cost in costs}) < len(costs):
+            raise ApiError(400, "Each cost can be split only once")
+        splits = [(cost, self.read_shares(inside, item.get("shares"), cost["amount"]))
+                  for cost, item in zip(costs, given)]
+        if len(splits) > 1:
+            label = re.sub(r"[^A-Za-z0-9_-]", "_", project["code"])
+            self.backup(time.strftime(f"before-splitting-{label}-%Y%m%d-%H%M%S"))
+        before = {line["id"]: line for line in self.load(db, project)["lines"]}
+        budgets, orders = {}, {}  # line id -> budget moved in or out; commitment id -> amount taken off
+        for cost, shares in splits:
+            line = cost["line_id"]
+            db.execute("DELETE FROM costs WHERE id = ?", (cost["id"],))
+            self.log(db, user, project["id"], "split", "costs", cost["id"], cost, None)
+            if cost["commitment_id"]:
+                orders[cost["commitment_id"]] = orders.get(cost["commitment_id"], 0) + cost["amount"]
+            budget = max(min(cost["amount"], before[line]["budget"] + budgets.get(line, 0)), 0)
+            budgets[line] = budgets.get(line, 0) - budget
+            shared = moved = 0
+            for (_, cents), (_, there) in zip(shares, self.add_shares(
+                    db, user, dict(cost, commitment_id=None), shares)):
+                shared += cents
+                part = budget * shared // cost["amount"] - moved
+                moved += part
+                budgets[there] = budgets.get(there, 0) + part
+        for table, column, changes in (("commitments", "amount", {k: -v for k, v in orders.items()}),
+                                       ("lines", "budget", budgets)):
+            for item_id, change in changes.items():
+                old = dict(db.execute(f"SELECT * FROM {table} WHERE id = ?", (item_id,)).fetchone())
+                self.save(db, user, old["project_id"], table, old, {column: max(old[column] + change, 0)})
+        # Where the budget could not cover the cost, keep what is still expected on the shared code.
+        for line in self.load(db, project)["lines"]:
+            if line["to_commit"] != before[line["id"]]["to_commit"]:
+                self.save(db, user, project["id"], "lines", line, {"remaining": before[line["id"]]["to_commit"]})
+        return {"split": len(given)}
+
+    @staticmethod
+    def read_shares(inside, given, total):
+        """[(contract, cents)] for the contracts that get a share of this total."""
+        if not isinstance(given, dict) or not set(given) <= {str(c["id"]) for c in inside}:
+            raise ApiError(400, "Choose contracts in this project")
+        shares = [(c, amount(c["code"], optional=True)(given.get(str(c["id"]))) or 0) for c in inside]
+        shares = [(c, cents) for c, cents in shares if cents]
+        if len(shares) < 2:
+            raise ApiError(400, "Enter an amount for at least two contracts")
+        if any((cents < 0) != (total < 0) for _, cents in shares):
+            raise ApiError(400, "Every share must have the same sign as the amount")
+        added = sum(cents for _, cents in shares)
+        if added != total:
+            raise ApiError(400, f"The shares add up to {added / 100:,.2f}, not {total / 100:,.2f}")
+        return shares
+
+    def add_shares(self, db, user, values, shares):
+        """Save each contract's share as its own cost. Returns [(cost id, line id)]."""
+        added = []
+        for n, (contract, cents) in enumerate(shares, 1):
+            note = f"(part {n} of {len(shares)}, total {values['amount'] / 100:,.2f})"
+            line = self.matching_line(db, user, values["line_id"], contract)
+            added.append((self.resource(db, user, "POST", contract, "costs", [], dict(
+                values, amount=f"{'-' if cents < 0 else ''}{abs(cents) // 100}.{abs(cents) % 100:02}",
+                line_id=line, description=f"{values['description']} {note}".strip()))["id"], line))
+        return added
+
+    def matching_line(self, db, user, line_id, target):
+        """The same cost code in another contract, added there without a budget if missing."""
+        line = dict(db.execute("SELECT code, name, category FROM lines WHERE id = ?", (line_id,)).fetchone())
+        there = rows(db, "SELECT id, code, name FROM lines WHERE project_id = ?", target["id"])
+        for other in there:
+            if (other["code"], other["name"].lower()) == (line["code"], line["name"].lower()):
+                return other["id"]
+        taken, code, n = {other["code"] for other in there}, line["code"], 1
+        while line["code"] in taken:
+            n += 1
+            line["code"] = f"{code}-{n}"
+        new = insert(db, "lines", dict(line, budget=0, project_id=target["id"], company_id=target["company_id"]))
+        self.log(db, user, target["id"], "created", "lines", new, None, dict(line, budget=0))
+        return new
 
     def resource(self, db, user, method, project, table, rest, body):
         pid = project["id"]
         if not rest:
             if method != "POST":
                 raise ApiError(405, "Not allowed")
-            blkbooks.guard(db, pid, table)
             values = clean(RESOURCES[table], body)
-            self.check_links(db, pid, table, values)
+            self.check_links(db, project, table, values)
             values.update(project_id=pid, company_id=project["company_id"])
+            if table == "billings":
+                values["received"] = 0  # required by databases from before payments existed
             new = insert(db, table, values)
             self.check_retention(db, pid, table)
             self.log(db, user, pid, "created", table, new, None, values)
@@ -649,11 +986,9 @@ class App:
         old = self.find(db, table, rest[0], "project_id", pid)
         if method == "PUT":
             values = clean(RESOURCES[table], body)
-            blkbooks.guard(db, pid, table, old, values)
-            self.check_links(db, pid, table, values, old)
+            self.check_links(db, project, table, values, old)
             self.save(db, user, pid, table, old, values)
         elif method == "DELETE":
-            blkbooks.guard(db, pid, table, old)
             db.execute(f"DELETE FROM {table} WHERE id = ?", (old["id"],))
             self.log(db, user, pid, "deleted", table, old["id"], old, None)
         else:
@@ -664,23 +999,35 @@ class App:
     @staticmethod
     def check_retention(db, pid, table):
         """Runs after every billing change; an error undoes the change."""
-        if table != "billings":
+        if table not in ("billings", "payments"):
             return
+        for b in rows(db, """SELECT b.*, sum(p.amount) AS paid FROM billings b JOIN payments p ON p.billing_id = b.id
+                             WHERE b.project_id = ? GROUP BY b.id""", pid):
+            if b["status"] == "draft":
+                raise ApiError(400, f"Submit billing {b['number']} before recording money received for it")
+            if b["paid"] > bill(b)["net"]:
+                raise ApiError(400, f"That is more than the amount due on billing {b['number']}")
         held = sum(b["retention"] - b["released"] for b in map(bill, rows(
             db, "SELECT * FROM billings WHERE project_id = ? AND status <> 'draft'", pid)))
         if held < 0:
             raise ApiError(400, "That would release more retention than the client is holding")
 
-    def check_links(self, db, pid, table, values, old=None):
+    def check_links(self, db, project, table, values, old=None):
+        pid = project["id"]
+        if table == "costs":
+            values["paid_on"] = (values["paid_on"] or values["date"]) if values["account_id"] else None
+        if values.get("account_id"):
+            accounts.check_account(db, project["company_id"], values["account_id"],
+                                   values.get("paid_on") or values["date"], project["currency"])
+        if table == "payments":
+            if values["amount"] <= 0:
+                raise ApiError(400, "Enter an amount above zero")
+            if values["billing_id"]:
+                self.find(db, "billings", values["billing_id"], "project_id", pid)
         if values.get("line_id"):
             self.find(db, "lines", values["line_id"], "project_id", pid)
         if table == "billings" and bill(values)["net"] < 0:
             raise ApiError(400, "Deductions are more than the amount billed")
-        if table == "billings" and values["received"]:
-            if values["status"] == "draft":
-                raise ApiError(400, "Submit the billing before recording money received")
-            if values["received"] > bill(values)["net"]:
-                raise ApiError(400, "Received is more than the amount due on this billing")
         if table == "changes" and values["cost"] and not values["line_id"]:
             raise ApiError(400, "Choose the cost code this budget change belongs to")
         if table == "costs" and values["commitment_id"]:
@@ -734,13 +1081,23 @@ class App:
 
     @staticmethod
     def load(db, project):
+        """One project's records. "group" adds up the project and the contracts inside it."""
         def get(table, order):
             return rows(db, f"SELECT * FROM {table} WHERE project_id = ? ORDER BY {order}",
                         project["id"])
         data = summarize(project, get("lines", "code"), get("changes", "number"),
                          get("commitments", "number"), get("costs", "date DESC, id DESC"),
-                         get("billings", "date, id"), get("receipts", "date DESC, id DESC"))
-        data["blk_books"] = blkbooks.link_info(db, project["id"])
+                         get("billings", "date, id"), get("payments", "date DESC, id DESC"),
+                         rows(db, "SELECT * FROM moves WHERE ? IN (project_id, to_project_id) "
+                                  "ORDER BY date DESC, id DESC", project["id"]))
+        data["accounts"] = rows(db, "SELECT id, name, status FROM accounts WHERE company_id = ? AND currency = ? "
+                                    "ORDER BY name", project["company_id"], project["currency"])
+        inside = [App.load(db, c) for c in App.contracts(db, project)]
+        data["contracts"] = [{"project": c["project"], "totals": c["totals"]} for c in inside]
+        data["group"] = {k: v + sum(c["totals"][k] for c in inside) for k, v in data["totals"].items()}
+        main = project["parent_id"] or project["id"]
+        data["family"] = rows(db, "SELECT id, code, name, parent_id FROM projects WHERE id = ? OR parent_id = ? "
+                                  "ORDER BY parent_id IS NOT NULL, code", main, main)
         return data
 
     def save(self, db, user, pid, table, old, values):
@@ -770,7 +1127,7 @@ def check_database(db):
         raise ValueError(f"The database is damaged: {result}")
 
 
-def export_csv(data):
+def export_csv(data, contracts=()):
     def safe(value):  # stop spreadsheet programs running text as a formula
         return "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
 
@@ -781,12 +1138,15 @@ def export_csv(data):
                ("Variance", "variance")]
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(["Code", "Description", "Category"] + [title for title, _ in columns])
-    for line in data["lines"]:
-        writer.writerow([safe(line["code"]), safe(line["name"]), line["category"]]
-                        + [f"{Decimal(line[key]) / 100:.2f}" for _, key in columns])
-    writer.writerow(["TOTAL", "", ""]
-                    + [f"{Decimal(data['totals'][key]) / 100:.2f}" for _, key in columns])
+    which = (lambda value: [value]) if contracts else (lambda value: [])  # a contract column only when needed
+    writer.writerow(which("Contract") + ["Code", "Description", "Category"] + [title for title, _ in columns])
+    for part in (data, *contracts):
+        for line in part["lines"]:
+            writer.writerow(which(safe(part["project"]["code"]))
+                            + [safe(line["code"]), safe(line["name"]), line["category"]]
+                            + [f"{Decimal(line[key]) / 100:.2f}" for _, key in columns])
+    writer.writerow(["TOTAL", "", ""] + which("")
+                    + [f"{Decimal(data['group'][key]) / 100:.2f}" for _, key in columns])
     return out.getvalue()
 
 
@@ -833,9 +1193,12 @@ def add_sample(db, user):
     for number, when, status, work, received in [
             ("BILL-01", "2026-11-05", "approved", 22_000_000, 19_800_000),
             ("BILL-02", "2026-12-05", "submitted", 14_500_000, 0)]:
-        insert(db, "billings", dict(own, number=number, date=when, status=status, work=work,
-                                    description="Progress billing", retention_rate=1_000,
-                                    released=0, received=received))
+        billing = insert(db, "billings", dict(own, number=number, date=when, status=status, work=work,
+                                              description="Progress billing", retention_rate=1_000, released=0,
+                                              received=0))
+        if received:
+            insert(db, "payments", dict(own, billing_id=billing, date=when, amount=received,
+                                        party="Example client"))
     App.log(db, user, pid, "created", "projects", pid, None, {"code": "SAMPLE"})
     return pid
 

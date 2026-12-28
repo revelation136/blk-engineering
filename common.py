@@ -1,4 +1,4 @@
-"""Small helpers shared by app.py and blkbooks.py."""
+"""Small helpers shared by the other modules."""
 
 
 class ApiError(Exception):

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from waitress import serve
 
-from app import MAX_IMPORT, ROOT, App
+from app import MAX_BODY, ROOT, App
 
 
 def main():
@@ -16,7 +16,7 @@ def main():
     app = App(db)
     app.start_daily_backups()
     serve(app, host=os.environ.get("BLK_HOST", "0.0.0.0"), port=int(os.environ.get("PORT", 8790)),
-          threads=8, ident=None, url_scheme="https", max_request_body_size=MAX_IMPORT + 1_000_000)
+          threads=8, ident=None, url_scheme="https", max_request_body_size=MAX_BODY * 2)
 
 
 if __name__ == "__main__":
